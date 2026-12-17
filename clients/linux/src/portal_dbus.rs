@@ -133,8 +133,31 @@ impl Portal {
         Self::session_handle(&r)
     }
 
+    /// Remember the compositor's ScreenCast restore token so the screen share
+    /// prompt is not shown on every run (Hyprland and other portals support it).
+    fn restore_token_path() -> std::path::PathBuf {
+        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/state/freefall/portal-restore-token")
+    }
+
+    fn saved_restore_token() -> Option<String> {
+        std::fs::read_to_string(Self::restore_token_path())
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn save_restore_token(token: &str) {
+        let path = Self::restore_token_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, token);
+    }
+
     /// Start a screencast (and, for drive mode, remote input in the same
-    /// session). Shows the compositor's picker.
+    /// session). Shows the compositor's picker only when no saved permission
+    /// can be reused.
     pub fn start(mut self, private: bool, remote: bool) -> Result<PortalSession, String> {
         const SC: &str = "org.freedesktop.portal.ScreenCast";
         const RD: &str = "org.freedesktop.portal.RemoteDesktop";
@@ -147,12 +170,18 @@ impl Portal {
             o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
+        let restore = Self::saved_restore_token();
         let token = self.token();
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         o.insert("types", Value::from(portal::source_type(private)));
         o.insert("multiple", Value::from(false));
         o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
+        // Ask the portal to keep this choice for later runs.
+        o.insert("persist_mode", Value::from(2u32));
+        if let Some(rt) = restore.as_deref() {
+            o.insert("restore_token", Value::from(rt));
+        }
         if self.request(SC, "SelectSources", &token, &(&handle, o)).is_err() {
             // Some backends do not offer an embedded cursor: ask without it.
             let token = self.token();
@@ -160,12 +189,21 @@ impl Portal {
             o.insert("handle_token", Value::from(token.as_str()));
             o.insert("types", Value::from(portal::source_type(private)));
             o.insert("multiple", Value::from(false));
+            o.insert("persist_mode", Value::from(2u32));
+            if let Some(rt) = restore.as_deref() {
+                o.insert("restore_token", Value::from(rt));
+            }
             self.request(SC, "SelectSources", &token, &(&handle, o))?;
         }
         let token = self.token();
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
+        if let Some(v) = results.get("restore_token") {
+            if let Value::Str(t) = &**v {
+                Self::save_restore_token(t);
+            }
+        }
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
@@ -366,7 +404,19 @@ impl Capture for PortalCapture {
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
+        // The first capture runs milliseconds after the PipeWire stream
+        // connects, before the compositor has finished the format exchange
+        // and sent the first frame. Wait for it instead of failing at once.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let f = loop {
+            if let Some(frame) = self.frames.latest() {
+                break frame;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("no frame from the compositor yet".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         let bounds = self.bounds().ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
@@ -469,9 +519,39 @@ impl Input for RemoteInput {
 
 // ------------------------------------------------------------------ stop shortcut
 
+/// Bind the stop shortcut through the GlobalShortcuts portal, and also watch
+/// the stop file that the Hyprland binding (SUPER+SHIFT+Escape) touches.
+pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+    let file = start_stop_file_monitor(tx.clone());
+    let portal = portal_shortcut_monitor(tx);
+    match (portal, file) {
+        (Ok(()), _) | (_, Ok(())) => Ok(()),
+        (Err(p), Err(f)) => Err(format!("{p}; {f}")),
+    }
+}
+
+/// Watch /tmp/freefall-stop: the Hyprland stop key touches it.
+pub fn start_stop_file_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+    let path = std::path::PathBuf::from("/tmp/freefall-stop");
+    let _ = std::fs::remove_file(&path);
+    std::thread::Builder::new()
+        .name("freefall-stop-file".into())
+        .spawn(move || loop {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+                if tx.send(monitor::Signal::Stop).is_err() {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        })
+        .map_err(|err| format!("stop file thread: {err}"))?;
+    Ok(())
+}
+
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
 /// activations from a thread. Fails when the portal backend lacks it.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
+fn portal_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<(), String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
     let session = p.create_session(GS)?;

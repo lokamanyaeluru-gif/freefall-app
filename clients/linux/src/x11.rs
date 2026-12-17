@@ -677,6 +677,10 @@ impl Input for XTestInput {
         "xtest"
     }
 
+    fn open(&self, name: &str) -> Result<String, String> {
+        input::open_app(name)
+    }
+
     fn post(
         &mut self,
         events: &[PlannedEvent],

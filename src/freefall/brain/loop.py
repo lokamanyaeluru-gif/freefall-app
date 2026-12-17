@@ -54,6 +54,102 @@ from ..platforms import resolve_platform
 from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
 
+
+def _is_clear_press(cmd: Command) -> bool:
+    """True when `cmd` clears or selects text in a field before replacing it."""
+    if cmd.verb != "press":
+        return False
+    keys = {str(k).lower() for k in cmd.args.get("keys", ())}
+    if keys & {"backspace", "delete", "forwarddelete", "del"}:
+        return True
+    return "a" in keys and bool(keys & {"ctrl", "control", "cmd", "command", "meta", "super"})
+
+
+def _rgb_diff_frac(a: bytes, b: bytes, channel_tol: int = 20) -> float:
+    n = min(len(a), len(b)) // 3
+    if n == 0:
+        return 0.0
+    changed = 0
+    for i in range(0, n * 3, 3):
+        if (
+            abs(a[i] - b[i]) > channel_tol
+            or abs(a[i + 1] - b[i + 1]) > channel_tol
+            or abs(a[i + 2] - b[i + 2]) > channel_tol
+        ):
+            changed += 1
+    return changed / n
+
+
+def _local_change(
+    before: Frame | None,
+    after: Frame | None,
+    points: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),
+) -> bool | None:
+    """True when a 64x64 patch around any clicked point changed meaningfully.
+    Returns None when frames are missing, non-image, or no points were clicked."""
+    if before is None or after is None or not points:
+        return None
+    if before.jpeg == after.jpeg:
+        return False
+    if (before.width, before.height) != (after.width, after.height):
+        return True
+    try:
+        from io import BytesIO
+        from PIL import Image
+
+        with Image.open(BytesIO(before.jpeg)) as im0, Image.open(BytesIO(after.jpeg)) as im1:
+            im0_rgb = im0.convert("RGB")
+            im1_rgb = im1.convert("RGB")
+            w, h = im0_rgb.size
+            for x, y in points:
+                box = (max(0, x - 32), max(0, y - 32), min(w, x + 32), min(h, y + 32))
+                if box[2] - box[0] < 2 or box[3] - box[1] < 2:
+                    continue
+                if _rgb_diff_frac(im0_rgb.crop(box).tobytes(), im1_rgb.crop(box).tobytes()) >= 0.03:
+                    return True
+            return False
+    except Exception:
+        return None
+
+
+def _visual_change(
+    before: Frame | None,
+    after: Frame | None,
+    points: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),
+) -> bool | None:
+    """True when two real screenshots differ meaningfully (either >= 0.5% of
+    the whole screen, or >= 5% of a 64x64 patch around any clicked point).
+    Returns None for synthetic non-image frames so callers fall back to raw
+    byte comparison."""
+    if before is None or after is None:
+        return None
+    if before.jpeg == after.jpeg:
+        return False
+    if (before.width, before.height) != (after.width, after.height):
+        return True
+    try:
+        from io import BytesIO
+        from PIL import Image
+
+        with Image.open(BytesIO(before.jpeg)) as im0, Image.open(BytesIO(after.jpeg)) as im1:
+            im0_rgb = im0.convert("RGB")
+            im1_rgb = im1.convert("RGB")
+            thumb = (160, 100)
+            b0 = im0_rgb.resize(thumb, Image.Resampling.BILINEAR).tobytes()
+            b1 = im1_rgb.resize(thumb, Image.Resampling.BILINEAR).tobytes()
+            if _rgb_diff_frac(b0, b1) >= 0.005:
+                return True
+            w, h = im0_rgb.size
+            for x, y in points:
+                box = (max(0, x - 32), max(0, y - 32), min(w, x + 32), min(h, y + 32))
+                if box[2] - box[0] < 2 or box[3] - box[1] < 2:
+                    continue
+                if _rgb_diff_frac(im0_rgb.crop(box).tobytes(), im1_rgb.crop(box).tobytes()) >= 0.05:
+                    return True
+            return False
+    except Exception:
+        return None
+
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 # How long a run or batch that ends on an error, a cancel or a closed
 # connection waits for the move back and release that let go of the mouse.
@@ -451,6 +547,7 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._opened_this_turn = False  # an app/URL opened this turn: skip blind input until next screenshot
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -461,6 +558,13 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        self._turn_cleared = False
+        self._turn_had_type = False
+        self._turn_typed: list[str] = []
+        self._turn_points: list[tuple[int, int]] = []
+        self._prev_typed: list[str] = []
+        self._typed_repeat_streak = 0
+        self._interrupt_reason = ""
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -509,6 +613,7 @@ class Brain:
                 self._target_pending = False
                 self._refocus_target = None
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
+        self._interrupt_reason = reason
         self.interrupted.set()
         self._log("interrupt", reason=reason)
 
@@ -1234,6 +1339,18 @@ class Brain:
             return
         if "stroke_checked" not in timing.extra and self.skips_past_stroke_limit(cmd, timing, assessment):
             return
+        if self._opened_this_turn and not self.cfg.dry_run and cmd.verb in MUTATING and cmd.verb != "open":
+            self._not_run(cmd)
+            if assessment is not None:
+                assessment.cancel()
+            await self.gate.finalize(cmd, Verdict("deny", "waiting for opened app screenshot"))
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            timing.extra["skipped"] = True
+            self.confirmed.append(f"{cmd.as_written} (skipped: wait for the opened app to appear next turn)")
+            self.print(f"  SKIPPED {cmd.raw}: waiting for opened app screenshot")
+            self._finish_timing(timing)
+            return
         if cmd.verb in MUTATING and self._repeats(cmd):
             self._not_run(cmd)
             if assessment is not None:
@@ -1391,6 +1508,16 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                if _is_clear_press(cmd):
+                    self._turn_cleared = True
+                elif cmd.verb in ("type", "el_type"):
+                    self._turn_had_type = True
+                    if not self._turn_cleared:
+                        typed = str(cmd.args.get("text", "")).strip()
+                        if typed:
+                            self._turn_typed.append(typed)
+                if "x" in cmd.args and "y" in cmd.args:
+                    self._turn_points.append((int(cmd.args["x"]), int(cmd.args["y"])))
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1401,6 +1528,7 @@ class Brain:
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
+            self._opened_this_turn = True
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
                 self._opened = None
@@ -1855,25 +1983,55 @@ class Brain:
 
     def _repeats(self, cmd: Command) -> bool:
         """Record an action line; True when it should not run: the last two
-        turns ran these same actions and this turn is starting a third copy."""
+        turns ran these same actions and this turn is starting a third copy,
+        or it repeats the same un-cleared `type` text a third time."""
         i = len(self._turn_actions)
         self._turn_actions.append(cmd.as_written)
-        return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
+        if self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]:
+            return True
+        if cmd.verb in ("type", "el_type") and not self._turn_cleared:
+            typed = str(cmd.args.get("text", "")).strip()
+            if typed and self._typed_repeat_streak >= 1 and typed in self._prev_typed:
+                return True
+        return False
 
-    def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
+    def _after_repeat(self, changes0: int | None, result: RunResult, frame0: Frame | None = None) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
         True when the turn only tried to repeat itself again (every action
         was skipped): the run is stuck. A repeat counts only when the screen
         did not change during the turn: the same click on a wizard's Next, or
         the same scroll down a page, that keeps changing the screen is making
-        progress, not stuck."""
+        progress, not stuck. Repeating the same un-cleared `type` text counts
+        even when the screen changed, because typing appends duplicate text."""
         acts = self._turn_actions
         if not acts:
             return False  # a turn without actions (say, wait) neither repeats nor resets
+        if not self._turn_mutated and not self._repeat_blocked:
+            # A turn whose mutating commands were all rejected (e.g. stale_target)
+            # did not execute; keep the prior turn's history intact.
+            return False
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
-        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
-        if acts == self._prev_actions and not moved:
+        raw_moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        latest = self.ring.newest()
+        if raw_moved and frame0 is not None:
+            vis = _visual_change(frame0, latest, self._turn_points)
+            moved = raw_moved if vis is None else vis
+        else:
+            moved = raw_moved
+        local_vis = _local_change(frame0, latest, self._turn_points) if frame0 is not None else None
+        missed_typed_click = self._turn_had_type and bool(self._turn_points) and local_vis is False
+        effective_typed = [] if missed_typed_click else self._turn_typed
+        same_typed = bool(effective_typed) and any(t in self._prev_typed for t in effective_typed)
+        if same_typed:
+            self._typed_repeat_streak += 1
+        elif effective_typed or self._turn_cleared:
+            self._typed_repeat_streak = 0
+        if effective_typed:
+            self._prev_typed = list(effective_typed)
+        elif self._turn_cleared:
+            self._prev_typed = []
+        if acts == self._prev_actions and (not moved or same_typed or missed_typed_click):
             self._repeat_streak += 1
         else:
             self._repeat_streak = 0
@@ -1887,6 +2045,30 @@ class Brain:
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
                 "skipped."
+            )
+        if same_typed and self._typed_repeat_streak == 1:
+            self.feedback.append(
+                "You typed the same text again without clearing the field first, which appends duplicate text. "
+                "Do NOT type it again: look at the screenshot and take the next step (for example, click a result "
+                "or Play button), or select all and backspace before typing a replacement."
+            )
+        elif self._repeat_blocked:
+            self.feedback.append(
+                "Skipped repeated typing because that exact text was already typed without clearing the field; "
+                "inspect the screenshot and take the next step instead."
+            )
+        elif (missed_typed_click or (not moved and local_vis is False)) and self._turn_points and self._repeat_streak == 0 and frame0 is not None:
+            px, py = self._turn_points[-1]
+            if self.space == NORM1000 and frame0.width and frame0.height:
+                gx = round(px * 1000 / frame0.width)
+                gy = round(py * 1000 / frame0.height)
+                where = f"{gx} {gy}"
+            else:
+                where = f"{px} {py}"
+            self.feedback.append(
+                f"Nothing changed around {where} after clicking there — that click missed the target. "
+                f"Do NOT click near {where} again; re-check the screenshot (account for any top bar or window "
+                "titlebar) and click a clearly different coordinate or use a keyboard shortcut."
             )
         return False
 
@@ -2166,15 +2348,23 @@ class Brain:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
+                reason = self._interrupt_reason
+                self._interrupt_reason = ""
                 await self._let_go_before_exit("interrupted")
                 released = self.executor.release_all()
                 if released:
                     self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-                self.print("interrupted: waiting for the user to be idle for 1.5 s")
-                while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
-                    await asyncio.sleep(0.1)
-                self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if not reason or reason.startswith("user"):
+                    self.print("interrupted: waiting for the user to be idle for 1.5 s")
+                    while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
+                        await asyncio.sleep(0.1)
+                    self.interrupted.clear()
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
+                else:
+                    self.interrupted.clear()
+                    self.feedback.append(
+                        f"Turn interrupted ({reason}); re-check the screenshot before acting."
+                    )
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -2199,7 +2389,12 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
+            self._turn_cleared = False
+            self._turn_had_type = False
+            self._opened_this_turn = False
+            self._turn_typed, self._turn_points = [], []
             changes0 = getattr(self.ring, "changes", None)
+            frame0 = self.ring.newest()
             self._model_failed = False
             self._turn_commands = 0
             turn_task = asyncio.create_task(self._turn(turn))
@@ -2281,7 +2476,7 @@ class Brain:
                         "effect. If the task was already complete before it, reply with done alone; "
                         "otherwise try another way."
                     )
-                    if self._after_repeat(changes0, result):
+                    if self._after_repeat(changes0, result, frame0):
                         break
                     if turn < self.cfg.max_turns:
                         self._done_summary = None
@@ -2304,7 +2499,7 @@ class Brain:
                 if p is not None and p < self.cfg.done_threshold:
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
-                    if not self.cfg.dry_run and self._after_repeat(changes0, result):
+                    if not self.cfg.dry_run and self._after_repeat(changes0, result, frame0):
                         break
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
@@ -2325,7 +2520,7 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
-            if self._after_repeat(changes0, result):
+            if self._after_repeat(changes0, result, frame0):
                 break
         result.turns = turn
         # Clocks still waiting for a screen change are not worth waiting for.

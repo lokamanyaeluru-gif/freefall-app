@@ -45,7 +45,7 @@ pub fn plan(server: DisplayServer) -> Option<BackendPlan> {
             capture_private: "portal-screencast-window",
             accessibility: "at-spi",
             background_input: "at-spi-actions",
-            drive_input: "portal-remote-desktop",
+            drive_input: "ydotool",
         }),
         DisplayServer::None => None,
     }

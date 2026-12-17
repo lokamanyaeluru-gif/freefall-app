@@ -106,3 +106,58 @@ def test_app_skips_just_the_repeated_line_and_finishes_the_check(rest):
             await s.close()
 
     asyncio.run(run())
+
+
+def test_duplicate_type_without_clear_is_blocked_even_when_screen_moves():
+    # Typing appends text and changes screen pixels every turn; even if the
+    # preceding click shifts slightly, repeating the same un-cleared type text
+    # must warn on turn 2 and skip on turn 3 instead of typing 4+ times.
+    turns = [
+        'click 743 66\ntype "The Big Lebowski"\npress return\n',
+        'click 662 66\ntype "The Big Lebowski"\npress return\n',
+        'click 662 66\ntype "The Big Lebowski"\npress return\n',
+        'click 655 155\ndone "playing"\n',
+    ]
+    brain, provider, backend, _ = _live(turns, max_turns=4)
+    _screen_moves_after_each_action(brain)
+    asyncio.run(brain.run("play The Big Lebowski soundtrack"))
+    typed = [e.text for e in backend.posted if e.kind == "unicode"]
+    assert typed == ["The Big Lebowski", "The Big Lebowski"]
+    feedback = provider.calls[2]["messages"][1].content
+    assert "without clearing the field first" in feedback
+
+
+def test_type_after_select_all_and_backspace_is_allowed():
+    turns = [
+        'click 743 66\ntype "The Big Lebowski"\n',
+        'click 743 66\npress ctrl+a\npress backspace\ntype "The Big Lebowski"\n',
+        'click 743 66\npress ctrl+a\npress backspace\ntype "The Big Lebowski"\n',
+    ]
+    brain, _, backend, _ = _live(turns, max_turns=3)
+    _screen_moves_after_each_action(brain)
+    asyncio.run(brain.run("replace search"))
+    typed = [e.text for e in backend.posted if e.kind == "unicode"]
+    assert typed == ["The Big Lebowski", "The Big Lebowski", "The Big Lebowski"]
+
+
+def test_stale_ignores_single_pixel_caret_blink_but_catches_real_change():
+    from io import BytesIO
+    from PIL import Image
+    from freefall.commands import parse_line
+    from freefall.server.dispatch import stale
+
+    def mk(draw_caret=False, bg=(30, 32, 29)):
+        im = Image.new("RGB", (64, 64), bg)
+        if draw_caret:
+            for y in range(24, 40):
+                im.putpixel((32, y), (255, 255, 255))
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=70)
+        return Frame(buf.getvalue(), 64, 64, 1.0, seq=1)
+
+    base = mk(draw_caret=False)
+    caret = Frame(mk(draw_caret=True).jpeg, 64, 64, 3.0, seq=2)
+    changed = Frame(mk(draw_caret=False, bg=(220, 40, 40)).jpeg, 64, 64, 3.0, seq=3)
+    cmd = parse_line("click 32 32")
+    assert not stale(cmd, base, caret, 3.5)
+    assert stale(cmd, base, changed, 3.5)

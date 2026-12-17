@@ -58,6 +58,24 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
+def _patch_changed(a: bytes, b: bytes, *, channel_tol: int = 20, min_frac: float = 0.15) -> bool:
+    """True when a meaningful share of RGB pixels changed beyond JPEG or blinking-caret jitter."""
+    if a == b:
+        return False
+    n = min(len(a), len(b)) // 3
+    if n == 0:
+        return False
+    changed = 0
+    for i in range(0, n * 3, 3):
+        if (
+            abs(a[i] - b[i]) > channel_tol
+            or abs(a[i + 1] - b[i + 1]) > channel_tol
+            or abs(a[i + 2] - b[i + 2]) > channel_tol
+        ):
+            changed += 1
+    return changed / n >= min_frac
+
+
 def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
@@ -76,13 +94,18 @@ def stale(cmd, frame, latest, now):
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
-    box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
+    box = (
+        max(0, min(x, u) - 8),
+        max(0, min(y, v) - 8),
+        min(frame.width, max(x, u) + 9),
+        min(frame.height, max(y, v) + 9),
+    )
 
     def pixels(f):
         with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
+            return im.convert("RGB").crop(box).tobytes()
 
-    return pixels(frame) != pixels(latest)
+    return _patch_changed(pixels(frame), pixels(latest))
 
 
 def _reported_name(name: str) -> str:

@@ -10,8 +10,9 @@
 //!   drew into it. Drive-mode input with XTest. Esc twice from XInput2 raw events.
 //! - Wayland ([`portal_dbus`]): the ScreenCast portal (monitor source for full
 //!   screen, window source for Private mode) with frames from PipeWire
-//!   (`pipewire` feature); drive-mode input through the RemoteDesktop portal;
-//!   the GlobalShortcuts portal binds a stop shortcut that stops everything.
+//!   (`pipewire` feature); drive-mode input through ydotool and Hyprland's
+//!   cursor dispatcher; the GlobalShortcuts portal or the Hyprland stop key
+//!   stops everything.
 //! - Accessibility on both ([`atspi`], [`ax`], [`atspi_dbus`]): AT-SPI over
 //!   D-Bus, only the target's own connections (pid plus start time), checked
 //!   again for every bus name met while walking. Background mode acts through
@@ -47,6 +48,8 @@ pub mod portal_dbus;
 pub mod pw;
 #[cfg(target_os = "linux")]
 pub mod x11;
+#[cfg(target_os = "linux")]
+pub mod ydotool;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::fakes;
@@ -67,7 +70,7 @@ pub fn disclosure(a: &Args) -> String {
     };
     format!(
         "Freefall is sharing {what} with the brain at {} until this run ends. \
-         Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
+         Press Esc twice to stop everything (on Wayland: SUPER+SHIFT+Escape).",
         a.brain
     )
 }
@@ -219,12 +222,14 @@ mod linux {
                     (Some(name), Some(a)) => Some(target::resolve(name, &target::merge(atspi_candidates(a, &probe)))?),
                     _ => None,
                 };
-                let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), mode == Mode::Drive)?;
+                // ScreenCast only: Hyprland's portal has no RemoteDesktop
+                // backend, so drive input goes through ydotool instead.
+                let mut session = portal_dbus::Portal::connect()?.start(target.is_some(), false)?;
                 let frames = frame_source(session.fd.take().ok_or("no PipeWire remote")?, session.stream.node)?;
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(portal_dbus::RemoteInput::new(session))
+                    Box::new(ydotool::YdotoolInput::new()?)
                 } else {
                     Box::new(input::ElementsOnly)
                 };
